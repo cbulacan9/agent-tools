@@ -1,9 +1,9 @@
 #!/bin/bash
 # ==============================================================================
-# run_agents.sh - Launch Claude Code sessions for agent roles via tmux
+# run_agents.sh - Launch Claude Code sessions with role-based skills via tmux
 # ==============================================================================
-# A generic utility for launching multi-agent Claude Code sessions.
-# Works with any project that has a prompts/roles/*.md structure.
+# A utility for launching multi-agent Claude Code sessions.
+# Each agent uses a global skill from ~/.claude/skills/ to define its role.
 #
 # Usage:
 #   run_agents.sh [options] [roles...]
@@ -11,10 +11,10 @@
 # Options:
 #   -p, --project PATH    Project directory (default: current directory)
 #   -s, --session NAME    Tmux session name (default: derived from project)
-#   -r, --roles-dir PATH  Roles directory relative to project (default: prompts/roles)
 #   -l, --list            List available roles and exit
 #   -k, --kill            Kill existing session and exit
 #   -a, --attach          Attach to existing session (don't launch new)
+#   -t, --tiled           Use tiled pane layout instead of windows
 #   -h, --help            Show this help
 #
 # Examples:
@@ -24,12 +24,13 @@
 #   run_agents.sh -l                       # List available roles
 #
 # Role shortcuts (built-in):
-#   architect, arch    -> system_architect
-#   impl, engineer     -> implementation_engineer
-#   test, tester       -> test_engineer
-#   review, reviewer   -> pr_reviewer
-#   qa                 -> qa_engineer
-#   docs               -> documentation
+#   architect, arch    -> system-architect
+#   impl, engineer     -> implementation-engineer
+#   test, tester       -> test-engineer
+#   review, reviewer   -> pr-reviewer
+#
+# Skills are loaded from ~/.claude/skills/ (global) or .claude/skills/ (project)
+# Install skills: cp -r /path/to/tools/skills/* ~/.claude/skills/
 # ==============================================================================
 
 set -e
@@ -37,10 +38,17 @@ set -e
 # Defaults
 PROJECT_DIR=""
 SESSION_NAME=""
-ROLES_SUBDIR="prompts/roles"
 ACTION="launch"
 SELECTED_ROLES=()
 TILED=false
+
+# Available roles (matching skill names in ~/.claude/skills/)
+AVAILABLE_ROLES=(
+    "system-architect"
+    "implementation-engineer"
+    "test-engineer"
+    "pr-reviewer"
+)
 
 # Colors
 RED='\033[0;31m'
@@ -60,15 +68,13 @@ usage() {
     exit 0
 }
 
-# Map common shortcuts to full role names
+# Map common shortcuts to role names
 resolve_role() {
     case "$1" in
-        architect|arch)     echo "system_architect" ;;
-        impl|engineer)      echo "implementation_engineer" ;;
-        test|tester)        echo "test_engineer" ;;
-        review|reviewer)    echo "pr_reviewer" ;;
-        qa)                 echo "qa_engineer" ;;
-        docs)               echo "documentation" ;;
+        architect|arch)     echo "system-architect" ;;
+        impl|engineer)      echo "implementation-engineer" ;;
+        test|tester)        echo "test-engineer" ;;
+        review|reviewer)    echo "pr-reviewer" ;;
         *)                  echo "$1" ;;
     esac
 }
@@ -76,8 +82,7 @@ resolve_role() {
 # Shorten role name for tmux window title
 get_window_name() {
     local role="$1"
-    # Remove common suffixes, truncate
-    echo "$role" | sed -E 's/_engineer$//; s/_architect$//' | cut -c1-12
+    echo "$role" | sed -E 's/-engineer$//; s/-architect$//; s/^system-//' | cut -c1-12
 }
 
 # Derive session name from project directory
@@ -88,23 +93,20 @@ derive_session_name() {
     echo "claude-${basename}" | tr '[:upper:]' '[:lower:]' | tr ' ' '-'
 }
 
-# Get all available roles in project
-get_available_roles() {
-    local roles_dir="$1"
-    if [ -d "$roles_dir" ]; then
-        find "$roles_dir" -maxdepth 1 -name "*.md" -type f 2>/dev/null | while read -r file; do
-            basename "$file" .md
-        done | sort
-    fi
+# Check if a skill exists globally or in project
+skill_exists() {
+    local skill="$1"
+    [ -f "$HOME/.claude/skills/$skill/SKILL.md" ] || \
+    [ -f "$PROJECT_DIR/.claude/skills/$skill/SKILL.md" ]
 }
 
 # Check prerequisites
 check_prerequisites() {
     local missing=()
-    
+
     command -v tmux &>/dev/null || missing+=("tmux")
     command -v claude &>/dev/null || missing+=("claude")
-    
+
     if [ ${#missing[@]} -gt 0 ]; then
         log_error "Missing required tools: ${missing[*]}"
         exit 1
@@ -121,10 +123,6 @@ parse_args() {
                 ;;
             -s|--session)
                 SESSION_NAME="$2"
-                shift 2
-                ;;
-            -r|--roles-dir)
-                ROLES_SUBDIR="$2"
                 shift 2
                 ;;
             -l|--list)
@@ -161,7 +159,7 @@ parse_args() {
     if [ -z "$PROJECT_DIR" ]; then
         PROJECT_DIR="$(pwd)"
     fi
-    
+
     # Resolve to absolute path
     PROJECT_DIR="$(cd "$PROJECT_DIR" 2>/dev/null && pwd)" || {
         log_error "Project directory not found: $PROJECT_DIR"
@@ -176,36 +174,44 @@ parse_args() {
 
 # List available roles
 do_list() {
-    local roles_dir="$PROJECT_DIR/$ROLES_SUBDIR"
-    
     echo "Project: $PROJECT_DIR"
-    echo "Roles directory: $roles_dir"
     echo ""
-    
-    if [ ! -d "$roles_dir" ]; then
-        log_error "Roles directory not found"
-        echo ""
-        echo "Expected structure:"
-        echo "  $PROJECT_DIR/"
-        echo "    prompts/"
-        echo "      roles/"
-        echo "        system_architect.md"
-        echo "        implementation_engineer.md"
-        echo "        ..."
-        exit 1
-    fi
-    
     echo "Available roles:"
-    get_available_roles "$roles_dir" | while read -r role; do
-        echo "  - $role"
+    for role in "${AVAILABLE_ROLES[@]}"; do
+        local status="?"
+        if skill_exists "$role"; then
+            status="installed"
+        else
+            status="not found"
+        fi
+        echo "  - $role ($status)"
     done
-    
+
     echo ""
     echo "Built-in shortcuts:"
-    echo "  arch, architect  -> system_architect"
-    echo "  impl, engineer   -> implementation_engineer"
-    echo "  test, tester     -> test_engineer"
-    echo "  review, reviewer -> pr_reviewer"
+    echo "  arch, architect  -> system-architect"
+    echo "  impl, engineer   -> implementation-engineer"
+    echo "  test, tester     -> test-engineer"
+    echo "  review, reviewer -> pr-reviewer"
+
+    echo ""
+    echo "Core skills (auto-invoked by Claude based on context):"
+    echo "  - production-safety"
+    echo "  - git-discipline"
+    echo "  - test-first-workflow"
+    echo "  - document-changes"
+
+    echo ""
+    echo "Skills location: ~/.claude/skills/"
+    if [ -d "$HOME/.claude/skills" ]; then
+        echo "Installed skills:"
+        ls -1 "$HOME/.claude/skills" 2>/dev/null | while read -r skill; do
+            echo "  - $skill"
+        done
+    else
+        log_warn "No global skills installed"
+        echo "Install with: cp -r /path/to/tools/skills/* ~/.claude/skills/"
+    fi
 }
 
 # Kill session
@@ -231,37 +237,34 @@ do_attach() {
 
 # Launch agents
 do_launch() {
-    local roles_dir="$PROJECT_DIR/$ROLES_SUBDIR"
-    
-    # Validate roles directory
-    if [ ! -d "$roles_dir" ]; then
-        log_error "Roles directory not found: $roles_dir"
-        exit 1
-    fi
-
     # Determine which roles to launch
     local roles_to_launch=()
-    
+
     if [ ${#SELECTED_ROLES[@]} -eq 0 ]; then
-        # No specific roles: launch all
-        while IFS= read -r role; do
-            [ -n "$role" ] && roles_to_launch+=("$role")
-        done < <(get_available_roles "$roles_dir")
+        # No specific roles: launch all available
+        for role in "${AVAILABLE_ROLES[@]}"; do
+            if skill_exists "$role"; then
+                roles_to_launch+=("$role")
+            fi
+        done
     else
-        # Resolve selected roles
+        # Resolve and validate selected roles
         for arg in "${SELECTED_ROLES[@]}"; do
             local resolved
             resolved=$(resolve_role "$arg")
-            if [ -f "$roles_dir/${resolved}.md" ]; then
+            if skill_exists "$resolved"; then
                 roles_to_launch+=("$resolved")
             else
-                log_warn "Role not found: $arg -> $resolved"
+                log_warn "Skill not found: $arg -> $resolved (skipping)"
             fi
         done
     fi
 
     if [ ${#roles_to_launch[@]} -eq 0 ]; then
         log_error "No valid roles to launch"
+        echo ""
+        echo "Install skills first:"
+        echo "  cp -r /path/to/tools/skills/* ~/.claude/skills/"
         exit 1
     fi
 
@@ -281,29 +284,32 @@ do_launch() {
     local first_role="${roles_to_launch[0]}"
     local first_window
     first_window=$(get_window_name "$first_role")
-    local first_file="$roles_dir/${first_role}.md"
 
     tmux new-session -d -s "$SESSION_NAME" -n "$first_window" -c "$PROJECT_DIR"
+    tmux send-keys -t "$SESSION_NAME:$first_window" "claude" Enter
+    sleep 2
+    # Invoke the skill and initialize
     tmux send-keys -t "$SESSION_NAME:$first_window" \
-        "claude --system-prompt \"$first_file\"" Enter
+        "Use the /$first_role skill. Then summarize your role and find the project plan." Enter
     log_success "$first_role -> $first_window"
 
     # Launch remaining roles
     for role in "${roles_to_launch[@]:1}"; do
         local window_name
         window_name=$(get_window_name "$role")
-        local role_file="$roles_dir/${role}.md"
 
         if [ "$TILED" = true ]; then
-            # Split current pane and launch there
             tmux split-window -t "$SESSION_NAME" -c "$PROJECT_DIR"
+            tmux send-keys -t "$SESSION_NAME" "claude" Enter
+            sleep 2
             tmux send-keys -t "$SESSION_NAME" \
-                "claude --system-prompt \"$role_file\"" Enter
+                "Use the /$role skill. Then summarize your role and find the project plan." Enter
         else
-            # Create new window
             tmux new-window -t "$SESSION_NAME" -n "$window_name" -c "$PROJECT_DIR"
+            tmux send-keys -t "$SESSION_NAME:$window_name" "claude" Enter
+            sleep 2
             tmux send-keys -t "$SESSION_NAME:$window_name" \
-                "claude --system-prompt \"$role_file\"" Enter
+                "Use the /$role skill. Then summarize your role and find the project plan." Enter
         fi
         log_success "$role -> $window_name"
         sleep 0.3
@@ -312,7 +318,7 @@ do_launch() {
     # Apply tiled layout if requested
     if [ "$TILED" = true ]; then
         tmux select-layout -t "$SESSION_NAME" tiled
-    fi 
+    fi
 
     echo ""
     log_success "All agents launched!"
@@ -336,7 +342,7 @@ do_launch() {
 main() {
     parse_args "$@"
     check_prerequisites
-    
+
     case "$ACTION" in
         list)   do_list ;;
         kill)   do_kill ;;
